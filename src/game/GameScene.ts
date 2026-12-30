@@ -25,14 +25,9 @@ const ASTEROID_MIN_RADIUS = 15;
 const ASTEROID_MAX_RADIUS = 40;
 const ASTEROID_MIN_SPEED = 60;      // px/с — это 1 px/кадр при 60 fps
 const ASTEROID_MAX_SPEED = 180;     // px/с — это 3 px/кадр при 60 fps
-// Сложность влияет на количество астероидов.
-const DIFFICULTIES = {
-  easy: { label: 'ЛЕГКИЙ', startCount: 3, maxCount: 10 },
-  medium: { label: 'СРЕДНИЙ', startCount: 5, maxCount: 15 },
-  hard: { label: 'СЛОЖНЫЙ', startCount: 7, maxCount: 20 },
-} as const;
-
-type Difficulty = keyof typeof DIFFICULTIES;
+// Количество астероидов (раньше выбиралось в меню, теперь фиксировано).
+const ASTEROID_START_COUNT = 5;
+const ASTEROID_MAX_COUNT = 15;
 
 const ASTEROID_COUNT_RAMP = 15;     // каждые N секунд добавляется ещё один астероид
 const ASTEROID_SPEED_RAMP = 90;     // за это время базовая скорость астероидов удваивается
@@ -69,7 +64,7 @@ interface Asteroid {
   radius: number;
 }
 
-type GameState = 'menu' | 'playing' | 'won' | 'lost';
+type GameState = 'menu' | 'playing' | 'paused' | 'won' | 'lost';
 
 /**
  * Линейная интерполяция цвета между двумя значениями 0xRRGGBB.
@@ -94,11 +89,12 @@ function lerpColor(a: number, b: number, t: number): number {
  * до 100%, уклоняясь от астероидов, и прыгни, пока звезда не взорвалась.
  *
  * Управление:
- *  - 1 / 2 / 3 или клик мыши — выбор сложности в меню
+ *  - клик по кнопке «ИГРАТЬ» — начало игры
  *  - A / ← — поворот влево
  *  - D / → — поворот вправо
  *  - W / ↑ — импульс вперёд (инерция, без самоторможения)
  *  - SPACE (удержание) — зарядка гипердвигателя
+ *  - P или клик по кнопке в углу — пауза во время игры
  *  - R — рестарт после победы или поражения (возврат в меню)
  */
 export class GameScene extends Phaser.Scene {
@@ -114,7 +110,6 @@ export class GameScene extends Phaser.Scene {
 
   // Состояние партии
   private state: GameState = 'menu';
-  private difficulty: Difficulty = 'medium';
   private elapsed = 0;       // общее время партии, с
   private survivalTime = 0;  // время выживания для таймера, с
   private spawnTimer = 0;    // задержка перед появлением следующего астероида
@@ -123,9 +118,8 @@ export class GameScene extends Phaser.Scene {
   private stars: Star[] = [];
   private asteroids: Asteroid[] = [];
 
-  // Меню выбора сложности
+  // Меню
   private menuTexts: Phaser.GameObjects.Text[] = [];
-  private menuDigitKeys: Phaser.Input.Keyboard.Key[] = [];
 
   // HUD
   private chargeBarBg!: Phaser.GameObjects.Rectangle;
@@ -134,11 +128,16 @@ export class GameScene extends Phaser.Scene {
   private timerText!: Phaser.GameObjects.Text;
   private hintText!: Phaser.GameObjects.Text;
 
+  // Пауза: кнопка в углу и оверлей на весь экран
+  private pauseButton!: Phaser.GameObjects.Text;
+  private pauseOverlay?: Phaser.GameObjects.Container;
+
   // Ввод
   private cursors!: Phaser.Types.Input.Keyboard.CursorKeys;
   private wasd!: Record<'up' | 'down' | 'left' | 'right', Phaser.Input.Keyboard.Key>;
   private space!: Phaser.Input.Keyboard.Key;
   private rKey!: Phaser.Input.Keyboard.Key;
+  private pKey!: Phaser.Input.Keyboard.Key;
 
   constructor() {
     super('GameScene');
@@ -149,7 +148,6 @@ export class GameScene extends Phaser.Scene {
     // изменяемое состояние нужно сбрасывать здесь, а не только в полях класса.
     this.hyperCharge = 0;
     this.state = 'menu';
-    this.difficulty = 'medium';
     this.elapsed = 0;
     this.survivalTime = 0;
     this.spawnTimer = 0;
@@ -162,6 +160,7 @@ export class GameScene extends Phaser.Scene {
     this.createStars();
     this.createShip();
     this.createHud();
+    this.createPauseButton();
     this.setupInput();
     this.createMenu();
     this.setGameObjectsVisible(false);
@@ -169,21 +168,21 @@ export class GameScene extends Phaser.Scene {
 
   update(_time: number, delta: number): void {
     const dt = delta / 1000;
-    this.elapsed += dt;
 
-    // В меню ждём выбора сложности: клик по пункту или клавиши 1/2/3.
+    // В меню ждём клика по кнопке «ИГРАТЬ».
     if (this.state === 'menu') {
-      const order: Difficulty[] = ['easy', 'medium', 'hard'];
-      for (let i = 0; i < this.menuDigitKeys.length; i++) {
-        if (Phaser.Input.Keyboard.JustDown(this.menuDigitKeys[i])) {
-          this.startGame(order[i]);
-          return;
-        }
+      return;
+    }
+
+    // На паузе снимаем её клавишей P.
+    if (this.state === 'paused') {
+      if (Phaser.Input.Keyboard.JustDown(this.pKey)) {
+        this.togglePause();
       }
       return;
     }
 
-    // После победы/поражения R возвращает в меню выбора сложности.
+    // После победы/поражения R возвращает в меню.
     if (this.state !== 'playing') {
       if (Phaser.Input.Keyboard.JustDown(this.rKey)) {
         this.scene.restart();
@@ -191,6 +190,13 @@ export class GameScene extends Phaser.Scene {
       return;
     }
 
+    // Вход в паузу: клавиша P или клик по кнопке в углу.
+    if (Phaser.Input.Keyboard.JustDown(this.pKey)) {
+      this.togglePause();
+      return;
+    }
+
+    this.elapsed += dt;
     this.survivalTime += dt;
     this.timerText.setText(`${Math.floor(this.survivalTime)}s`);
 
@@ -212,7 +218,7 @@ export class GameScene extends Phaser.Scene {
     this.checkCollisions();
   }
 
-  // ─── Меню выбора сложности ───────────────────────────────────────────
+  // ─── Меню ─────────────────────────────────────────────────────────────
   private createMenu(): void {
     const cx = GAME_WIDTH / 2;
     const addMenuText = (
@@ -234,31 +240,28 @@ export class GameScene extends Phaser.Scene {
     this.menuTexts.push(
       addMenuText(262, 'Заряди гипердвигатель до 100% и прыгни', '22px', SUBTITLE_TEXT),
     );
-    this.menuTexts.push(addMenuText(330, 'Выбери сложность:', '26px', HUD_TEXT));
 
-    const entries: { difficulty: Difficulty; hint: string }[] = [
-      { difficulty: 'easy', hint: 'мало астероидов' },
-      { difficulty: 'medium', hint: 'средне астероидов' },
-      { difficulty: 'hard', hint: 'много астероидов' },
-    ];
-    entries.forEach((entry, i) => {
-      const label = DIFFICULTIES[entry.difficulty].label;
-      const item = this.add
-        .text(cx, 390 + i * 52, `${i + 1}. ${label} — ${entry.hint}`, {
-          fontFamily: 'system-ui, sans-serif',
-          fontSize: '28px',
-          color: HUD_TEXT,
-        })
-        .setOrigin(0.5)
-        .setDepth(30)
-        .setInteractive({ useHandCursor: true });
-      item.on('pointerdown', () => this.startGame(entry.difficulty));
-      this.menuTexts.push(item);
-    });
+    // Кнопка «ИГРАТЬ» — единственный способ начать партию.
+    const playButton = this.add
+      .text(cx, 360, 'ИГРАТЬ', {
+        fontFamily: 'system-ui, sans-serif',
+        fontSize: '34px',
+        color: '#0f172a',
+        backgroundColor: '#ffbe0b',
+        padding: { x: 28, y: 12 },
+      })
+      .setOrigin(0.5)
+      .setDepth(30)
+      .setInteractive({ useHandCursor: true });
+    playButton.on('pointerdown', () => this.startGame());
+    this.menuTexts.push(playButton);
+
+    this.menuTexts.push(
+      addMenuText(450, 'A/D — поворот, W — импульс, SPACE — зарядка, P — пауза', '18px', HINT_TEXT),
+    );
   }
 
-  private startGame(difficulty: Difficulty): void {
-    this.difficulty = difficulty;
+  private startGame(): void {
     this.menuTexts.forEach((t) => t.destroy());
     this.menuTexts = [];
     this.elapsed = 0;
@@ -276,6 +279,59 @@ export class GameScene extends Phaser.Scene {
     this.chargePercentText.setVisible(visible);
     this.timerText.setVisible(visible);
     this.hintText.setVisible(visible);
+    this.pauseButton.setVisible(visible);
+  }
+
+  // ─── Пауза ────────────────────────────────────────────────────────────
+  private createPauseButton(): void {
+    this.pauseButton = this.add
+      .text(GAME_WIDTH - 16, GAME_HEIGHT - 12, '❚❚ пауза (P)', {
+        fontFamily: 'monospace',
+        fontSize: '18px',
+        color: HINT_TEXT,
+      })
+      .setOrigin(1, 1)
+      .setDepth(22)
+      .setInteractive({ useHandCursor: true });
+    this.pauseButton.on('pointerdown', () => this.togglePause());
+  }
+
+  /** Включает паузу во время игры и снимает её. */
+  private togglePause(): void {
+    if (this.state === 'playing') {
+      this.state = 'paused';
+      this.showPauseOverlay();
+      this.pauseButton.setText('▶ продолжить');
+    } else if (this.state === 'paused') {
+      this.state = 'playing';
+      this.pauseOverlay?.destroy();
+      this.pauseOverlay = undefined;
+      this.pauseButton.setText('❚❚ пауза (P)');
+    }
+  }
+
+  private showPauseOverlay(): void {
+    const cx = GAME_WIDTH / 2;
+    const cy = GAME_HEIGHT / 2;
+    const dim = this.add.rectangle(cx, cy, GAME_WIDTH, GAME_HEIGHT, 0x000000, 0.6);
+    const title = this.add
+      .text(cx, cy - 30, 'ПАУЗА', {
+        fontFamily: 'system-ui, sans-serif',
+        fontSize: '44px',
+        color: HUD_TEXT,
+      })
+      .setOrigin(0.5);
+    const hint = this.add
+      .text(cx, cy + 26, 'Нажми P или кликни здесь, чтобы продолжить', {
+        fontFamily: 'system-ui, sans-serif',
+        fontSize: '20px',
+        color: SUBTITLE_TEXT,
+      })
+      .setOrigin(0.5);
+
+    this.pauseOverlay = this.add.container(0, 0, [dim, title, hint]).setDepth(40);
+    dim.setInteractive();
+    dim.on('pointerdown', () => this.togglePause());
   }
 
   // ─── Корабль ─────────────────────────────────────────────────────────
@@ -484,10 +540,9 @@ export class GameScene extends Phaser.Scene {
    * от ASTEROID_START_COUNT до ASTEROID_MAX_COUNT.
    */
   private spawnAsteroids(dt: number): void {
-    const difficulty = DIFFICULTIES[this.difficulty];
     const maxCount = Math.min(
-      difficulty.maxCount,
-      difficulty.startCount + Math.floor(this.elapsed / ASTEROID_COUNT_RAMP),
+      ASTEROID_MAX_COUNT,
+      ASTEROID_START_COUNT + Math.floor(this.elapsed / ASTEROID_COUNT_RAMP),
     );
 
     this.spawnTimer -= dt;
@@ -589,6 +644,7 @@ export class GameScene extends Phaser.Scene {
     this.state = 'won';
     this.ship.setVisible(false);
     this.chargeRing.setVisible(false);
+    this.pauseButton.setVisible(false);
     this.updateChargeHud();
 
     // Экран вспыхивает белым и гаснет за 0.5 секунды.
@@ -628,6 +684,7 @@ export class GameScene extends Phaser.Scene {
     this.cameras.main.shake(350, 0.008); // небольшая тряска экрана
     this.ship.setVisible(false);
     this.chargeRing.setVisible(false);
+    this.pauseButton.setVisible(false);
 
     this.add
       .text(GAME_WIDTH / 2, GAME_HEIGHT / 2 - 36, 'HYPERJUMP FAILED', {
@@ -668,10 +725,6 @@ export class GameScene extends Phaser.Scene {
     }) as Record<'up' | 'down' | 'left' | 'right', Phaser.Input.Keyboard.Key>;
     this.space = this.input.keyboard.addKey(Phaser.Input.Keyboard.KeyCodes.SPACE);
     this.rKey = this.input.keyboard.addKey(Phaser.Input.Keyboard.KeyCodes.R);
-    this.menuDigitKeys = [
-      Phaser.Input.Keyboard.KeyCodes.ONE,
-      Phaser.Input.Keyboard.KeyCodes.TWO,
-      Phaser.Input.Keyboard.KeyCodes.THREE,
-    ].map((code) => this.input.keyboard!.addKey(code));
+    this.pKey = this.input.keyboard.addKey(Phaser.Input.Keyboard.KeyCodes.P);
   }
 }
