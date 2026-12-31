@@ -1,40 +1,39 @@
 import Phaser from 'phaser';
+import {
+  GAME_WIDTH,
+  GAME_HEIGHT,
+  PLAYER_RADIUS,
+  TURN_SPEED,
+  CHARGING_TURN_FACTOR,
+  THRUST,
+  MAX_SPEED,
+  CHARGE_RATE,
+  CHARGE_DRAIN,
+  CENTER_CHARGE_RADIUS,
+  EDGE_CHARGE_RADIUS,
+  EDGE_CHARGE_PENALTY,
+  CHARGE_BAR_WIDTH,
+  CHARGE_BAR_HEIGHT,
+  HUD_Y,
+  ASTEROID_MIN_RADIUS,
+  ASTEROID_MAX_RADIUS,
+  ASTEROID_MIN_SPEED,
+  ASTEROID_MAX_SPEED,
+  ASTEROID_START_COUNT,
+  ASTEROID_MAX_COUNT,
+  ASTEROID_COUNT_RAMP,
+  ASTEROID_SPEED_RAMP,
+  ASTEROID_SPEED_CAP,
+  ASTEROID_SPAWN_MIN,
+  ASTEROID_SPAWN_MAX,
+  STAR_COUNT,
+  PHASE_2_TRIGGER,
+  PHASE_2_SPEED_MULTIPLIER,
+  PHASE_2_SPAWN_MULTIPLIER,
+  PHASE_2_BANNER_TIME,
+} from './settings';
 
-// ─── Игровые константы ─────────────────────────────────────────────────
-// Все важные параметры вынесены сюда, чтобы их было легко менять.
-const GAME_WIDTH = 960;
-const GAME_HEIGHT = 640;
-
-const PLAYER_RADIUS = 12;          // радиус коллизии корабля (круг-круг)
-const TURN_SPEED = 3.2;            // скорость поворота, рад/с
-const CHARGING_TURN_FACTOR = 0.5;  // при зарядке поворот замедляется на 50%
-const THRUST = 420;                // ускорение от импульса, px/с²
-const MAX_SPEED = 460;             // предел скорости, чтобы корабль был управляемым
-
-const CHARGE_RATE = 1 / 9;         // зарядка: 0→100% примерно за 9 секунд
-const CHARGE_DRAIN = 1 / 2.5;      // разряд: 100%→0 примерно за 2.5 секунды
-const CENTER_CHARGE_RADIUS = 100;  // внутри этого радиуса зарядка максимально быстрая
-const EDGE_CHARGE_RADIUS = 400;    // на этом радиусе и дальше зарядка медленная
-const EDGE_CHARGE_PENALTY = 0.5;   // множитель зарядки на краю (1.0 → 0.5)
-
-const CHARGE_BAR_WIDTH = 300;
-const CHARGE_BAR_HEIGHT = 20;
-const HUD_Y = 34;
-
-const ASTEROID_MIN_RADIUS = 15;
-const ASTEROID_MAX_RADIUS = 40;
-const ASTEROID_MIN_SPEED = 60;      // px/с — это 1 px/кадр при 60 fps
-const ASTEROID_MAX_SPEED = 180;     // px/с — это 3 px/кадр при 60 fps
-// Количество астероидов (раньше выбиралось в меню, теперь фиксировано).
-const ASTEROID_START_COUNT = 5;
-const ASTEROID_MAX_COUNT = 15;
-
-const ASTEROID_COUNT_RAMP = 15;     // каждые N секунд добавляется ещё один астероид
-const ASTEROID_SPEED_RAMP = 90;     // за это время базовая скорость астероидов удваивается
-const ASTEROID_SPEED_CAP = 2.5;     // предел роста скорости астероидов
-
-const STAR_COUNT = 80;
-
+// ─── Цвета ─────────────────────────────────────────────────────────────
 const SHIP_COLOR = 0xffffff;
 const SHIP_STROKE = 0xbbbbbb;
 const ASTEROID_COLOR = 0x888888;
@@ -65,6 +64,7 @@ interface Asteroid {
 }
 
 type GameState = 'menu' | 'playing' | 'paused' | 'won' | 'lost';
+type GamePhase = 1 | 2;
 
 /**
  * Линейная интерполяция цвета между двумя значениями 0xRRGGBB.
@@ -94,8 +94,11 @@ function lerpColor(a: number, b: number, t: number): number {
  *  - D / → — поворот вправо
  *  - W / ↑ — импульс вперёд (инерция, без самоторможения)
  *  - SPACE (удержание) — зарядка гипердвигателя
- *  - P или клик по кнопке в углу — пауза во время игры
+ *  - P / Esc или клик по кнопке в углу — пауза во время игры
  *  - R — рестарт после победы или поражения (возврат в меню)
+ *
+ * Когда зарядка доходит до PHASE_2_TRIGGER, начинается вторая фаза:
+ * астероиды летят быстрее и появляются чаще. Переход — один раз за попытку.
  */
 export class GameScene extends Phaser.Scene {
   // Корабль и его физика
@@ -110,9 +113,14 @@ export class GameScene extends Phaser.Scene {
 
   // Состояние партии
   private state: GameState = 'menu';
+  private phase: GamePhase = 1;  // 1 — обычная, 2 — усиленная
   private elapsed = 0;       // общее время партии, с
   private survivalTime = 0;  // время выживания для таймера, с
   private spawnTimer = 0;    // задержка перед появлением следующего астероида
+
+  // Надпись «ФАЗА 2» и время её показа
+  private phaseBanner?: Phaser.GameObjects.Text;
+  private phaseBannerTimer = 0;
 
   // Объекты на сцене
   private stars: Star[] = [];
@@ -138,6 +146,7 @@ export class GameScene extends Phaser.Scene {
   private space!: Phaser.Input.Keyboard.Key;
   private rKey!: Phaser.Input.Keyboard.Key;
   private pKey!: Phaser.Input.Keyboard.Key;
+  private pauseKeyBound = false;
 
   constructor() {
     super('GameScene');
@@ -148,9 +157,12 @@ export class GameScene extends Phaser.Scene {
     // изменяемое состояние нужно сбрасывать здесь, а не только в полях класса.
     this.hyperCharge = 0;
     this.state = 'menu';
+    this.phase = 1;
     this.elapsed = 0;
     this.survivalTime = 0;
     this.spawnTimer = 0;
+    this.phaseBanner = undefined;
+    this.phaseBannerTimer = 0;
     this.angle = 0;
     this.vx = 0;
     this.vy = 0;
@@ -162,6 +174,7 @@ export class GameScene extends Phaser.Scene {
     this.createHud();
     this.createPauseButton();
     this.setupInput();
+    this.bindPauseKey();
     this.createMenu();
     this.setGameObjectsVisible(false);
   }
@@ -174,7 +187,7 @@ export class GameScene extends Phaser.Scene {
       return;
     }
 
-    // На паузе снимаем её клавишей P.
+    // На паузе снимаем её клавишей P (Esc — отдельным слушателем).
     if (this.state === 'paused') {
       if (Phaser.Input.Keyboard.JustDown(this.pKey)) {
         this.togglePause();
@@ -190,7 +203,7 @@ export class GameScene extends Phaser.Scene {
       return;
     }
 
-    // Вход в паузу: клавиша P или клик по кнопке в углу.
+    // Вход в паузу: клавиша P (Esc — отдельным слушателем).
     if (Phaser.Input.Keyboard.JustDown(this.pKey)) {
       this.togglePause();
       return;
@@ -206,6 +219,12 @@ export class GameScene extends Phaser.Scene {
     this.updateCharging(charging, dt);
     this.updateChargeRing(charging);
     this.updateStars();
+    this.updatePhaseBanner(dt);
+
+    // Вторая фаза — по прогрессу зарядки, ровно один раз за попытку.
+    if (this.phase === 1 && this.hyperCharge >= PHASE_2_TRIGGER) {
+      this.startPhase2();
+    }
 
     // Победа — заряд достиг 100%.
     if (this.hyperCharge >= 1) {
@@ -221,24 +240,10 @@ export class GameScene extends Phaser.Scene {
   // ─── Меню ─────────────────────────────────────────────────────────────
   private createMenu(): void {
     const cx = GAME_WIDTH / 2;
-    const addMenuText = (
-      y: number,
-      text: string,
-      size: string,
-      color: string,
-    ): Phaser.GameObjects.Text =>
-      this.add
-        .text(cx, y, text, {
-          fontFamily: 'system-ui, sans-serif',
-          fontSize: size,
-          color,
-        })
-        .setOrigin(0.5)
-        .setDepth(30);
 
-    this.menuTexts.push(addMenuText(200, 'HYPERJUMP', '52px', '#ffbe0b'));
+    this.menuTexts.push(this.addCenterText(200, 'HYPERJUMP', '52px', '#ffbe0b', 30));
     this.menuTexts.push(
-      addMenuText(262, 'Заряди гипердвигатель до 100% и прыгни', '22px', SUBTITLE_TEXT),
+      this.addCenterText(262, 'Заряди гипердвигатель до 100% и прыгни', '22px', SUBTITLE_TEXT, 30),
     );
 
     // Кнопка «ИГРАТЬ» — единственный способ начать партию.
@@ -257,7 +262,13 @@ export class GameScene extends Phaser.Scene {
     this.menuTexts.push(playButton);
 
     this.menuTexts.push(
-      addMenuText(450, 'A/D — поворот, W — импульс, SPACE — зарядка, P — пауза', '18px', HINT_TEXT),
+      this.addCenterText(
+        450,
+        'A/D — поворот, W — импульс, SPACE — зарядка, P/Esc — пауза',
+        '18px',
+        HINT_TEXT,
+        30,
+      ),
     );
   }
 
@@ -282,10 +293,31 @@ export class GameScene extends Phaser.Scene {
     this.pauseButton.setVisible(visible);
   }
 
+  /**
+   * Создаёт текст с общим шрифтом по центру по горизонтали.
+   * Вынесено, чтобы не повторять параметры шрифта в меню, паузе и финале.
+   */
+  private addCenterText(
+    y: number,
+    text: string,
+    size: string,
+    color: string,
+    depth = 0,
+  ): Phaser.GameObjects.Text {
+    return this.add
+      .text(GAME_WIDTH / 2, y, text, {
+        fontFamily: 'system-ui, sans-serif',
+        fontSize: size,
+        color,
+      })
+      .setOrigin(0.5)
+      .setDepth(depth);
+  }
+
   // ─── Пауза ────────────────────────────────────────────────────────────
   private createPauseButton(): void {
     this.pauseButton = this.add
-      .text(GAME_WIDTH - 16, GAME_HEIGHT - 12, '❚❚ пауза (P)', {
+      .text(GAME_WIDTH - 16, GAME_HEIGHT - 12, '❚❚ пауза (P/Esc)', {
         fontFamily: 'monospace',
         fontSize: '18px',
         color: HINT_TEXT,
@@ -306,7 +338,7 @@ export class GameScene extends Phaser.Scene {
       this.state = 'playing';
       this.pauseOverlay?.destroy();
       this.pauseOverlay = undefined;
-      this.pauseButton.setText('❚❚ пауза (P)');
+      this.pauseButton.setText('❚❚ пауза (P/Esc)');
     }
   }
 
@@ -314,20 +346,13 @@ export class GameScene extends Phaser.Scene {
     const cx = GAME_WIDTH / 2;
     const cy = GAME_HEIGHT / 2;
     const dim = this.add.rectangle(cx, cy, GAME_WIDTH, GAME_HEIGHT, 0x000000, 0.6);
-    const title = this.add
-      .text(cx, cy - 30, 'ПАУЗА', {
-        fontFamily: 'system-ui, sans-serif',
-        fontSize: '44px',
-        color: HUD_TEXT,
-      })
-      .setOrigin(0.5);
-    const hint = this.add
-      .text(cx, cy + 26, 'Нажми P или кликни здесь, чтобы продолжить', {
-        fontFamily: 'system-ui, sans-serif',
-        fontSize: '20px',
-        color: SUBTITLE_TEXT,
-      })
-      .setOrigin(0.5);
+    const title = this.addCenterText(cy - 30, 'ПАУЗА', '44px', HUD_TEXT);
+    const hint = this.addCenterText(
+      cy + 26,
+      'Нажми P или Esc (или кликни здесь), чтобы продолжить',
+      '20px',
+      SUBTITLE_TEXT,
+    );
 
     this.pauseOverlay = this.add.container(0, 0, [dim, title, hint]).setDepth(40);
     dim.setInteractive();
@@ -545,9 +570,13 @@ export class GameScene extends Phaser.Scene {
       ASTEROID_START_COUNT + Math.floor(this.elapsed / ASTEROID_COUNT_RAMP),
     );
 
+    // Во второй фазе астероиды появляются заметно чаще.
+    const spawnScale = this.phase === 2 ? PHASE_2_SPAWN_MULTIPLIER : 1;
+
     this.spawnTimer -= dt;
     if (this.asteroids.length >= maxCount || this.spawnTimer > 0) return;
-    this.spawnTimer = Phaser.Math.FloatBetween(0.3, 0.8);
+    this.spawnTimer =
+      Phaser.Math.FloatBetween(ASTEROID_SPAWN_MIN, ASTEROID_SPAWN_MAX) * spawnScale;
 
     // Случайная точка на одной из четырёх сторон экрана.
     const side = Phaser.Math.Between(0, 3);
@@ -576,8 +605,10 @@ export class GameScene extends Phaser.Scene {
     const baseAngle = Math.atan2(GAME_HEIGHT / 2 - y, GAME_WIDTH / 2 - x);
     const angle = baseAngle + Phaser.Math.FloatBetween(-0.6, 0.6);
 
-    // Базовая скорость со временем постепенно растёт.
-    const speedScale = 1 + Math.min(ASTEROID_SPEED_CAP, this.elapsed / ASTEROID_SPEED_RAMP);
+    // Базовая скорость со временем растёт, а во второй фазе — ещё выше.
+    const phaseSpeed = this.phase === 2 ? PHASE_2_SPEED_MULTIPLIER : 1;
+    const speedScale =
+      (1 + Math.min(ASTEROID_SPEED_CAP, this.elapsed / ASTEROID_SPEED_RAMP)) * phaseSpeed;
     const speed = Phaser.Math.FloatBetween(ASTEROID_MIN_SPEED, ASTEROID_MAX_SPEED) * speedScale;
 
     const radius = Phaser.Math.FloatBetween(ASTEROID_MIN_RADIUS, ASTEROID_MAX_RADIUS);
@@ -639,6 +670,41 @@ export class GameScene extends Phaser.Scene {
     }
   }
 
+  // ─── Вторая фаза ──────────────────────────────────────────────────────
+  /** Переход во вторую фазу по прогрессу зарядки (вызывается один раз). */
+  private startPhase2(): void {
+    this.phase = 2;
+    this.showPhaseBanner();
+  }
+
+  /** Показывает надпись «ФАЗА 2», которая плавно гаснет. */
+  private showPhaseBanner(): void {
+    this.phaseBanner?.destroy();
+    this.phaseBanner = this.addCenterText(
+      GAME_HEIGHT / 2 - 90,
+      'ФАЗА 2',
+      '46px',
+      '#ffbe0b',
+      25,
+    );
+    this.phaseBannerTimer = PHASE_2_BANNER_TIME;
+  }
+
+  /** Обновляет надпись «ФАЗА 2». На паузе не вызывается — таймер замирает. */
+  private updatePhaseBanner(dt: number): void {
+    if (!this.phaseBanner) return;
+
+    this.phaseBannerTimer -= dt;
+    if (this.phaseBannerTimer <= 0) {
+      this.phaseBanner.destroy();
+      this.phaseBanner = undefined;
+      return;
+    }
+    this.phaseBanner.setAlpha(
+      Phaser.Math.Clamp(this.phaseBannerTimer / PHASE_2_BANNER_TIME, 0, 1),
+    );
+  }
+
   // ─── Победа и поражение ───────────────────────────────────────────────
   private winGame(): void {
     this.state = 'won';
@@ -662,21 +728,8 @@ export class GameScene extends Phaser.Scene {
       onComplete: () => flash.destroy(),
     });
 
-    this.add
-      .text(GAME_WIDTH / 2, GAME_HEIGHT / 2 - 30, 'HYPERJUMP SUCCESSFUL', {
-        fontFamily: 'system-ui, sans-serif',
-        fontSize: '38px',
-        color: '#ffbe0b',
-      })
-      .setOrigin(0.5);
-
-    this.add
-      .text(GAME_WIDTH / 2, GAME_HEIGHT / 2 + 34, 'Press R to restart', {
-        fontFamily: 'system-ui, sans-serif',
-        fontSize: '20px',
-        color: HINT_TEXT,
-      })
-      .setOrigin(0.5);
+    this.addCenterText(GAME_HEIGHT / 2 - 30, 'HYPERJUMP SUCCESSFUL', '38px', '#ffbe0b');
+    this.addCenterText(GAME_HEIGHT / 2 + 34, 'Press R to restart', '20px', HINT_TEXT);
   }
 
   private loseGame(): void {
@@ -686,29 +739,9 @@ export class GameScene extends Phaser.Scene {
     this.chargeRing.setVisible(false);
     this.pauseButton.setVisible(false);
 
-    this.add
-      .text(GAME_WIDTH / 2, GAME_HEIGHT / 2 - 36, 'HYPERJUMP FAILED', {
-        fontFamily: 'system-ui, sans-serif',
-        fontSize: '40px',
-        color: LOSE_TEXT,
-      })
-      .setOrigin(0.5);
-
-    this.add
-      .text(GAME_WIDTH / 2, GAME_HEIGHT / 2 + 4, 'SHIP DESTROYED', {
-        fontFamily: 'system-ui, sans-serif',
-        fontSize: '24px',
-        color: SUBTITLE_TEXT,
-      })
-      .setOrigin(0.5);
-
-    this.add
-      .text(GAME_WIDTH / 2, GAME_HEIGHT / 2 + 44, 'Press R to restart', {
-        fontFamily: 'system-ui, sans-serif',
-        fontSize: '20px',
-        color: HINT_TEXT,
-      })
-      .setOrigin(0.5);
+    this.addCenterText(GAME_HEIGHT / 2 - 36, 'HYPERJUMP FAILED', '40px', LOSE_TEXT);
+    this.addCenterText(GAME_HEIGHT / 2 + 4, 'SHIP DESTROYED', '24px', SUBTITLE_TEXT);
+    this.addCenterText(GAME_HEIGHT / 2 + 44, 'Press R to restart', '20px', HINT_TEXT);
   }
 
   // ─── Ввод ─────────────────────────────────────────────────────────────
@@ -727,4 +760,23 @@ export class GameScene extends Phaser.Scene {
     this.rKey = this.input.keyboard.addKey(Phaser.Input.Keyboard.KeyCodes.R);
     this.pKey = this.input.keyboard.addKey(Phaser.Input.Keyboard.KeyCodes.P);
   }
+
+  /** Навешивает обработчик Esc один раз за жизнь сцены. */
+  private bindPauseKey(): void {
+    if (this.pauseKeyBound) return;
+    this.pauseKeyBound = true;
+    window.addEventListener('keydown', this.handlePauseKey);
+  }
+
+  /**
+   * Пауза по Esc через обычное DOM-событие — не зависит от опроса клавиш
+   * Phaser и поэтому срабатывает надёжно.
+   */
+  private readonly handlePauseKey = (event: KeyboardEvent): void => {
+    if (event.key !== 'Escape' && event.key !== 'Esc') return;
+    if (event.repeat) return;
+    if (this.state === 'playing' || this.state === 'paused') {
+      this.togglePause();
+    }
+  };
 }

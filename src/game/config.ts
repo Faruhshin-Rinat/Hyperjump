@@ -1,12 +1,13 @@
 import Phaser from 'phaser';
 import { GameScene } from './GameScene';
+import { GAME_WIDTH, GAME_HEIGHT } from './settings';
 
 export function createGame(parent: string): Phaser.Game {
   const config: Phaser.Types.Core.GameConfig = {
     type: Phaser.AUTO,
     parent,
-    width: 960,
-    height: 640,
+    width: GAME_WIDTH,
+    height: GAME_HEIGHT,
     backgroundColor: '#0a0a0a',
     scene: [GameScene],
     scale: {
